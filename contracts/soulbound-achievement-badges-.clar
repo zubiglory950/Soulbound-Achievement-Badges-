@@ -31,6 +31,21 @@
     legendary: uint
 })
 
+(define-map achievement-progress principal {
+    login-streak: uint,
+    transactions-made: uint,
+    contracts-deployed: uint,
+    tokens-minted: uint,
+    total-activity: uint
+})
+
+(define-map milestone-thresholds (string-ascii 32) {
+    bronze-threshold: uint,
+    silver-threshold: uint,
+    gold-threshold: uint,
+    legendary-threshold: uint
+})
+
 (define-constant err-owner-only (err u100))
 (define-constant err-not-token-owner (err u101))
 (define-constant err-token-not-found (err u102))
@@ -68,6 +83,33 @@
 
 (define-read-only (get-achievement-template (achievement-type (string-ascii 32)))
     (map-get? achievement-templates achievement-type)
+)
+
+(define-read-only (get-user-progress (user principal))
+    (default-to {login-streak: u0, transactions-made: u0, contracts-deployed: u0, tokens-minted: u0, total-activity: u0}
+        (map-get? achievement-progress user))
+)
+
+(define-read-only (get-milestone-thresholds (milestone-type (string-ascii 32)))
+    (map-get? milestone-thresholds milestone-type)
+)
+
+(define-read-only (check-milestone-eligibility (user principal) (milestone-type (string-ascii 32)))
+    (let (
+        (progress (get-user-progress user))
+        (thresholds (unwrap! (map-get? milestone-thresholds milestone-type) (err u404)))
+        (activity-count (get total-activity progress))
+    )
+        (if (>= activity-count (get legendary-threshold thresholds))
+            (ok "legendary")
+            (if (>= activity-count (get gold-threshold thresholds))
+                (ok "gold")
+                (if (>= activity-count (get silver-threshold thresholds))
+                    (ok "silver")
+                    (if (>= activity-count (get bronze-threshold thresholds))
+                        (ok "bronze")
+                        (ok "none")))))
+    )
 )
 
 (define-read-only (has-achievement (user principal) (achievement-type (string-ascii 32)))
@@ -172,10 +214,84 @@
     )
 )
 
+(define-public (create-milestone-system 
+    (milestone-type (string-ascii 32))
+    (bronze-threshold uint)
+    (silver-threshold uint)
+    (gold-threshold uint)
+    (legendary-threshold uint))
+    (begin
+        (asserts! (is-eq tx-sender (var-get contract-owner)) err-owner-only)
+        (ok (map-set milestone-thresholds milestone-type {
+            bronze-threshold: bronze-threshold,
+            silver-threshold: silver-threshold,
+            gold-threshold: gold-threshold,
+            legendary-threshold: legendary-threshold
+        }))
+    )
+)
+
+(define-public (update-user-progress 
+    (user principal)
+    (activity-type (string-ascii 32))
+    (increment uint))
+    (let (
+        (current-progress (get-user-progress user))
+        (new-total (+ (get total-activity current-progress) increment))
+    )
+        (asserts! (is-eq tx-sender (var-get contract-owner)) err-owner-only)
+        (if (is-eq activity-type "login")
+            (ok (map-set achievement-progress user 
+                (merge current-progress {
+                    login-streak: (+ (get login-streak current-progress) increment),
+                    total-activity: new-total
+                })))
+            (if (is-eq activity-type "transaction")
+                (ok (map-set achievement-progress user 
+                    (merge current-progress {
+                        transactions-made: (+ (get transactions-made current-progress) increment),
+                        total-activity: new-total
+                    })))
+                (if (is-eq activity-type "contract")
+                    (ok (map-set achievement-progress user 
+                        (merge current-progress {
+                            contracts-deployed: (+ (get contracts-deployed current-progress) increment),
+                            total-activity: new-total
+                        })))
+                    (if (is-eq activity-type "token")
+                        (ok (map-set achievement-progress user 
+                            (merge current-progress {
+                                tokens-minted: (+ (get tokens-minted current-progress) increment),
+                                total-activity: new-total
+                            })))
+                        (ok (map-set achievement-progress user 
+                            (merge current-progress {total-activity: new-total})))))))
+    )
+)
+
+(define-public (award-milestone-achievement 
+    (recipient principal) 
+    (milestone-type (string-ascii 32)))
+    (let (
+        (eligibility (unwrap! (check-milestone-eligibility recipient milestone-type) err-achievement-not-found))
+        (achievement-id (unwrap-panic (as-max-len? (concat milestone-type "-") u32)))
+        (full-achievement-type (unwrap-panic (as-max-len? (concat achievement-id eligibility) u32)))
+    )
+        (asserts! (is-eq tx-sender (var-get contract-owner)) err-owner-only)
+        (asserts! (not (is-eq eligibility "none")) (err u107))
+        (award-achievement recipient full-achievement-type)
+    )
+)
+
 (begin
     (try! (create-achievement-template "first-login" "First Steps" "Welcome to the platform! You've taken your first step." "https://example.com/first-login.png" "bronze"))
     (try! (create-achievement-template "early-adopter" "Early Adopter" "One of the first 100 users on the platform." "https://example.com/early-adopter.png" "silver"))
     (try! (create-achievement-template "power-user" "Power User" "Completed 50 actions on the platform." "https://example.com/power-user.png" "gold"))
     (try! (create-achievement-template "legend" "Platform Legend" "Achieved legendary status through exceptional contributions." "https://example.com/legend.png" "legendary"))
+    (try! (create-achievement-template "activity-bronze" "Active Contributor" "Reached bronze activity milestone." "https://example.com/activity-bronze.png" "bronze"))
+    (try! (create-achievement-template "activity-silver" "Dedicated User" "Reached silver activity milestone." "https://example.com/activity-silver.png" "silver"))
+    (try! (create-achievement-template "activity-gold" "Platform Expert" "Reached gold activity milestone." "https://example.com/activity-gold.png" "gold"))
+    (try! (create-achievement-template "activity-legendary" "Ultimate Champion" "Reached legendary activity milestone." "https://example.com/activity-legendary.png" "legendary"))
+    (try! (create-milestone-system "activity" u10 u50 u150 u500))
     (ok true)
 )
