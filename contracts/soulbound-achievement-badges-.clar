@@ -46,6 +46,13 @@
     legendary-threshold: uint
 })
 
+(define-map achievement-prerequisites (string-ascii 32) (list 10 (string-ascii 32)))
+
+(define-map achievement-chains (string-ascii 32) {
+    unlocks: (list 5 (string-ascii 32)),
+    unlocked-by: (optional (string-ascii 32))
+})
+
 (define-constant err-owner-only (err u100))
 (define-constant err-not-token-owner (err u101))
 (define-constant err-token-not-found (err u102))
@@ -53,6 +60,8 @@
 (define-constant err-achievement-inactive (err u104))
 (define-constant err-already-earned (err u105))
 (define-constant err-transfer-not-allowed (err u106))
+(define-constant err-prerequisites-not-met (err u107))
+(define-constant err-invalid-prerequisite (err u108))
 
 (define-read-only (get-last-token-id)
     (var-get last-token-id)
@@ -112,6 +121,24 @@
     )
 )
 
+(define-read-only (get-achievement-prerequisites (achievement-type (string-ascii 32)))
+    (default-to (list) (map-get? achievement-prerequisites achievement-type))
+)
+
+(define-read-only (get-achievement-chains (achievement-type (string-ascii 32)))
+    (map-get? achievement-chains achievement-type)
+)
+
+(define-read-only (check-prerequisites-met (user principal) (achievement-type (string-ascii 32)))
+    (let ((required-achievements (get-achievement-prerequisites achievement-type)))
+        (fold check-single-prerequisite required-achievements true))
+)
+
+(define-read-only (get-unlockable-achievements (user principal))
+    (let ((user-badges (get-user-achievements user)))
+        (fold collect-unlockable-achievements user-badges (list)))
+)
+
 (define-read-only (has-achievement (user principal) (achievement-type (string-ascii 32)))
     (let ((user-badges (get-user-achievements user)))
         (fold check-achievement-match user-badges none))
@@ -130,6 +157,32 @@
                      (is-eq (get achievement-type (unwrap-panic metadata)) "first-login"))
                 (some token-id)
                 none)))
+)
+
+(define-private (check-single-prerequisite (required-achievement (string-ascii 32)) (current-result bool))
+    (if (not current-result)
+        false
+        (is-some (has-achievement tx-sender required-achievement)))
+)
+
+(define-private (collect-unlockable-achievements (token-id uint) (current-list (list 20 (string-ascii 32))))
+    (let (
+        (metadata (get-token-metadata token-id))
+        (achievement-type (get achievement-type (default-to 
+            {name: "", description: "", image: "", achievement-type: "", earned-at: u0, difficulty: ""}
+            metadata)))
+        (chain-info (get-achievement-chains achievement-type))
+    )
+        (if (is-some chain-info)
+            (let ((unlocks (get unlocks (unwrap-panic chain-info))))
+                (fold append-if-unique unlocks current-list))
+            current-list))
+)
+
+(define-private (append-if-unique (achievement (string-ascii 32)) (current-list (list 20 (string-ascii 32))))
+    (if (is-none (index-of current-list achievement))
+        (unwrap-panic (as-max-len? (append current-list achievement) u20))
+        current-list)
 )
 
 (define-public (create-achievement-template 
@@ -168,6 +221,7 @@
         (asserts! (is-eq tx-sender (var-get contract-owner)) err-owner-only)
         (asserts! (get active template) err-achievement-inactive)
         (asserts! (not (is-some (has-achievement recipient achievement-type))) err-already-earned)
+        (asserts! (check-prerequisites-met recipient achievement-type) err-prerequisites-not-met)
         
         (try! (nft-mint? achievement-badge new-token-id recipient))
         (map-set token-metadata new-token-id {
@@ -283,6 +337,38 @@
     )
 )
 
+(define-public (set-achievement-prerequisites 
+    (achievement-type (string-ascii 32))
+    (prerequisites (list 10 (string-ascii 32))))
+    (begin
+        (asserts! (is-eq tx-sender (var-get contract-owner)) err-owner-only)
+        (ok (map-set achievement-prerequisites achievement-type prerequisites))
+    )
+)
+
+(define-public (create-achievement-chain 
+    (achievement-type (string-ascii 32))
+    (unlocks (list 5 (string-ascii 32)))
+    (unlocked-by (optional (string-ascii 32))))
+    (begin
+        (asserts! (is-eq tx-sender (var-get contract-owner)) err-owner-only)
+        (ok (map-set achievement-chains achievement-type {
+            unlocks: unlocks,
+            unlocked-by: unlocked-by
+        }))
+    )
+)
+
+(define-public (award-with-prerequisites 
+    (recipient principal) 
+    (achievement-type (string-ascii 32)))
+    (begin
+        (asserts! (is-eq tx-sender (var-get contract-owner)) err-owner-only)
+        (asserts! (check-prerequisites-met recipient achievement-type) err-prerequisites-not-met)
+        (award-achievement recipient achievement-type)
+    )
+)
+
 (begin
     (try! (create-achievement-template "first-login" "First Steps" "Welcome to the platform! You've taken your first step." "https://example.com/first-login.png" "bronze"))
     (try! (create-achievement-template "early-adopter" "Early Adopter" "One of the first 100 users on the platform." "https://example.com/early-adopter.png" "silver"))
@@ -292,6 +378,15 @@
     (try! (create-achievement-template "activity-silver" "Dedicated User" "Reached silver activity milestone." "https://example.com/activity-silver.png" "silver"))
     (try! (create-achievement-template "activity-gold" "Platform Expert" "Reached gold activity milestone." "https://example.com/activity-gold.png" "gold"))
     (try! (create-achievement-template "activity-legendary" "Ultimate Champion" "Reached legendary activity milestone." "https://example.com/activity-legendary.png" "legendary"))
+    (try! (create-achievement-template "veteran" "Platform Veteran" "Mastered the platform through dedication." "https://example.com/veteran.png" "legendary"))
     (try! (create-milestone-system "activity" u10 u50 u150 u500))
+    (try! (set-achievement-prerequisites "early-adopter" (list "first-login")))
+    (try! (set-achievement-prerequisites "power-user" (list "first-login" "early-adopter")))
+    (try! (set-achievement-prerequisites "legend" (list "power-user" "activity-gold")))
+    (try! (set-achievement-prerequisites "veteran" (list "legend" "activity-legendary")))
+    (try! (create-achievement-chain "first-login" (list "early-adopter") none))
+    (try! (create-achievement-chain "early-adopter" (list "power-user") (some "first-login")))
+    (try! (create-achievement-chain "power-user" (list "legend") (some "early-adopter")))
+    (try! (create-achievement-chain "legend" (list "veteran") (some "power-user")))
     (ok true)
 )
