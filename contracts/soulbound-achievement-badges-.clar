@@ -53,6 +53,20 @@
     unlocked-by: (optional (string-ascii 32))
 })
 
+(define-map achievement-stats (string-ascii 32) {
+    total-awarded: uint,
+    first-awarded-at: uint,
+    last-awarded-at: uint,
+    unique-holders: uint
+})
+
+(define-map global-stats {key: (string-ascii 16)} {
+    total-users: uint,
+    total-achievements-awarded: uint,
+    most-popular-achievement: (string-ascii 32),
+    rarest-achievement: (string-ascii 32)
+})
+
 (define-constant err-owner-only (err u100))
 (define-constant err-not-token-owner (err u101))
 (define-constant err-token-not-found (err u102))
@@ -139,6 +153,37 @@
         (fold collect-unlockable-achievements user-badges (list)))
 )
 
+(define-read-only (get-achievement-stats (achievement-type (string-ascii 32)))
+    (default-to {total-awarded: u0, first-awarded-at: u0, last-awarded-at: u0, unique-holders: u0}
+        (map-get? achievement-stats achievement-type))
+)
+
+(define-read-only (get-global-stats)
+    (default-to {total-users: u0, total-achievements-awarded: u0, most-popular-achievement: "", rarest-achievement: ""}
+        (map-get? global-stats {key: "main"}))
+)
+
+(define-read-only (calculate-achievement-rarity (achievement-type (string-ascii 32)))
+    (let (
+        (stats (get-achievement-stats achievement-type))
+        (global (get-global-stats))
+        (holders (get unique-holders stats))
+        (total-users (get total-users global))
+    )
+        (if (> total-users u0)
+            (ok (* (/ (* holders u10000) total-users) u1))
+            (ok u0)))
+)
+
+(define-read-only (get-achievement-leaderboard)
+    (let ((global (get-global-stats)))
+        (ok {
+            most-popular: (get most-popular-achievement global),
+            rarest: (get rarest-achievement global),
+            total-awarded: (get total-achievements-awarded global)
+        }))
+)
+
 (define-read-only (has-achievement (user principal) (achievement-type (string-ascii 32)))
     (let ((user-badges (get-user-achievements user)))
         (fold check-achievement-match user-badges none))
@@ -183,6 +228,30 @@
     (if (is-none (index-of current-list achievement))
         (unwrap-panic (as-max-len? (append current-list achievement) u20))
         current-list)
+)
+
+(define-private (update-achievement-stats (achievement-type (string-ascii 32)) (recipient principal))
+    (let (
+        (current-stats (get-achievement-stats achievement-type))
+        (current-block stacks-block-height)
+        (first-time (is-eq (get total-awarded current-stats) u0))
+    )
+        (map-set achievement-stats achievement-type {
+            total-awarded: (+ (get total-awarded current-stats) u1),
+            first-awarded-at: (if first-time current-block (get first-awarded-at current-stats)),
+            last-awarded-at: current-block,
+            unique-holders: (+ (get unique-holders current-stats) u1)
+        }))
+)
+
+(define-private (update-global-stats)
+    (let (
+        (current-global (get-global-stats))
+    )
+        (map-set global-stats {key: "main"} 
+            (merge current-global {
+                total-achievements-awarded: (+ (get total-achievements-awarded current-global) u1)
+            })))
 )
 
 (define-public (create-achievement-template 
@@ -239,6 +308,8 @@
         (map-set user-achievement-counts recipient 
             (update-achievement-counts current-counts (get difficulty template)))
         
+        (update-achievement-stats achievement-type recipient)
+        (update-global-stats)
         (var-set last-token-id new-token-id)
         (ok new-token-id)
     )
@@ -369,6 +440,43 @@
     )
 )
 
+(define-public (initialize-global-stats)
+    (begin
+        (asserts! (is-eq tx-sender (var-get contract-owner)) err-owner-only)
+        (ok (map-set global-stats {key: "main"} {
+            total-users: u0,
+            total-achievements-awarded: u0,
+            most-popular-achievement: "",
+            rarest-achievement: ""
+        }))
+    )
+)
+
+(define-public (update-user-count (new-count uint))
+    (let ((current-global (get-global-stats)))
+        (asserts! (is-eq tx-sender (var-get contract-owner)) err-owner-only)
+        (ok (map-set global-stats {key: "main"}
+            (merge current-global {total-users: new-count})))
+    )
+)
+
+(define-public (refresh-leaderboard)
+    (let (
+        (current-global (get-global-stats))
+        (first-login-stats (get-achievement-stats "first-login"))
+        (legend-stats (get-achievement-stats "legend"))
+    )
+        (asserts! (is-eq tx-sender (var-get contract-owner)) err-owner-only)
+        (ok (map-set global-stats {key: "main"}
+            (merge current-global {
+                most-popular-achievement: (if (> (get total-awarded first-login-stats) u0) "first-login" ""),
+                rarest-achievement: (if (and (> (get total-awarded legend-stats) u0) 
+                                           (< (get total-awarded legend-stats) (get total-awarded first-login-stats))) 
+                                      "legend" "")
+            })))
+    )
+)
+
 (begin
     (try! (create-achievement-template "first-login" "First Steps" "Welcome to the platform! You've taken your first step." "https://example.com/first-login.png" "bronze"))
     (try! (create-achievement-template "early-adopter" "Early Adopter" "One of the first 100 users on the platform." "https://example.com/early-adopter.png" "silver"))
@@ -388,5 +496,6 @@
     (try! (create-achievement-chain "early-adopter" (list "power-user") (some "first-login")))
     (try! (create-achievement-chain "power-user" (list "legend") (some "early-adopter")))
     (try! (create-achievement-chain "legend" (list "veteran") (some "power-user")))
+    (try! (initialize-global-stats))
     (ok true)
 )
