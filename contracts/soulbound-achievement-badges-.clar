@@ -67,6 +67,18 @@
     rarest-achievement: (string-ascii 32)
 })
 
+(define-map authorized-awarders {awarder: principal, achievement-type: (string-ascii 32)} {
+    authorized: bool,
+    awarded-count: uint,
+    authorized-at: uint
+})
+
+(define-map awarder-permissions principal {
+    can-award-all: bool,
+    total-authorized: uint,
+    revoked: bool
+})
+
 (define-constant err-owner-only (err u100))
 (define-constant err-not-token-owner (err u101))
 (define-constant err-token-not-found (err u102))
@@ -76,6 +88,8 @@
 (define-constant err-transfer-not-allowed (err u106))
 (define-constant err-prerequisites-not-met (err u107))
 (define-constant err-invalid-prerequisite (err u108))
+(define-constant err-not-authorized (err u109))
+(define-constant err-awarder-revoked (err u110))
 
 (define-read-only (get-last-token-id)
     (var-get last-token-id)
@@ -184,6 +198,30 @@
         }))
 )
 
+(define-read-only (is-authorized-awarder (awarder principal) (achievement-type (string-ascii 32)))
+    (let (
+        (specific-auth (default-to {authorized: false, awarded-count: u0, authorized-at: u0}
+            (map-get? authorized-awarders {awarder: awarder, achievement-type: achievement-type})))
+        (general-perms (default-to {can-award-all: false, total-authorized: u0, revoked: false}
+            (map-get? awarder-permissions awarder)))
+    )
+        (and 
+            (not (get revoked general-perms))
+            (or (get authorized specific-auth) (get can-award-all general-perms))))
+)
+
+(define-read-only (get-awarder-info (awarder principal) (achievement-type (string-ascii 32)))
+    (ok {
+        specific: (map-get? authorized-awarders {awarder: awarder, achievement-type: achievement-type}),
+        general: (map-get? awarder-permissions awarder)
+    })
+)
+
+(define-read-only (get-awarder-stats (awarder principal))
+    (default-to {can-award-all: false, total-authorized: u0, revoked: false}
+        (map-get? awarder-permissions awarder))
+)
+
 (define-read-only (has-achievement (user principal) (achievement-type (string-ascii 32)))
     (let ((user-badges (get-user-achievements user)))
         (fold check-achievement-match user-badges none))
@@ -254,6 +292,23 @@
             })))
 )
 
+(define-private (update-awarder-count (awarder principal) (achievement-type (string-ascii 32)))
+    (let (
+        (current-auth (default-to {authorized: false, awarded-count: u0, authorized-at: u0}
+            (map-get? authorized-awarders {awarder: awarder, achievement-type: achievement-type})))
+    )
+        (if (get authorized current-auth)
+            (map-set authorized-awarders {awarder: awarder, achievement-type: achievement-type}
+                (merge current-auth {awarded-count: (+ (get awarded-count current-auth) u1)}))
+            false))
+)
+
+(define-private (check-award-permission (awarder principal) (achievement-type (string-ascii 32)))
+    (or 
+        (is-eq awarder (var-get contract-owner))
+        (is-authorized-awarder awarder achievement-type))
+)
+
 (define-public (create-achievement-template 
     (achievement-type (string-ascii 32))
     (name (string-ascii 64))
@@ -287,7 +342,7 @@
         (current-achievements (get-user-achievements recipient))
         (current-counts (get-user-achievement-counts recipient))
     )
-        (asserts! (is-eq tx-sender (var-get contract-owner)) err-owner-only)
+        (asserts! (check-award-permission tx-sender achievement-type) err-not-authorized)
         (asserts! (get active template) err-achievement-inactive)
         (asserts! (not (is-some (has-achievement recipient achievement-type))) err-already-earned)
         (asserts! (check-prerequisites-met recipient achievement-type) err-prerequisites-not-met)
@@ -310,6 +365,7 @@
         
         (update-achievement-stats achievement-type recipient)
         (update-global-stats)
+        (update-awarder-count tx-sender achievement-type)
         (var-set last-token-id new-token-id)
         (ok new-token-id)
     )
@@ -474,6 +530,55 @@
                                            (< (get total-awarded legend-stats) (get total-awarded first-login-stats))) 
                                       "legend" "")
             })))
+    )
+)
+
+(define-public (authorize-awarder (awarder principal) (achievement-type (string-ascii 32)))
+    (let (
+        (current-perms (default-to {can-award-all: false, total-authorized: u0, revoked: false}
+            (map-get? awarder-permissions awarder)))
+    )
+        (asserts! (is-eq tx-sender (var-get contract-owner)) err-owner-only)
+        (map-set authorized-awarders {awarder: awarder, achievement-type: achievement-type} {
+            authorized: true,
+            awarded-count: u0,
+            authorized-at: stacks-block-height
+        })
+        (ok (map-set awarder-permissions awarder
+            (merge current-perms {total-authorized: (+ (get total-authorized current-perms) u1)})))
+    )
+)
+
+(define-public (revoke-awarder (awarder principal) (achievement-type (string-ascii 32)))
+    (let (
+        (current-auth (unwrap! (map-get? authorized-awarders {awarder: awarder, achievement-type: achievement-type})
+            err-not-authorized))
+    )
+        (asserts! (is-eq tx-sender (var-get contract-owner)) err-owner-only)
+        (ok (map-set authorized-awarders {awarder: awarder, achievement-type: achievement-type}
+            (merge current-auth {authorized: false})))
+    )
+)
+
+(define-public (grant-global-award-permission (awarder principal))
+    (let (
+        (current-perms (default-to {can-award-all: false, total-authorized: u0, revoked: false}
+            (map-get? awarder-permissions awarder)))
+    )
+        (asserts! (is-eq tx-sender (var-get contract-owner)) err-owner-only)
+        (ok (map-set awarder-permissions awarder
+            (merge current-perms {can-award-all: true})))
+    )
+)
+
+(define-public (revoke-all-permissions (awarder principal))
+    (let (
+        (current-perms (default-to {can-award-all: false, total-authorized: u0, revoked: false}
+            (map-get? awarder-permissions awarder)))
+    )
+        (asserts! (is-eq tx-sender (var-get contract-owner)) err-owner-only)
+        (ok (map-set awarder-permissions awarder
+            (merge current-perms {can-award-all: false, revoked: true})))
     )
 )
 
