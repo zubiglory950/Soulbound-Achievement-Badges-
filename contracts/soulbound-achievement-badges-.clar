@@ -4,6 +4,7 @@
 
 (define-data-var last-token-id uint u0)
 (define-data-var contract-owner principal tx-sender)
+(define-data-var paused bool false)
 
 (define-map token-metadata uint {
     name: (string-ascii 64),
@@ -90,6 +91,7 @@
 (define-constant err-invalid-prerequisite (err u108))
 (define-constant err-not-authorized (err u109))
 (define-constant err-awarder-revoked (err u110))
+(define-constant err-contract-paused (err u111))
 
 (define-read-only (get-last-token-id)
     (var-get last-token-id)
@@ -342,6 +344,7 @@
         (current-achievements (get-user-achievements recipient))
         (current-counts (get-user-achievement-counts recipient))
     )
+        (asserts! (not (var-get paused)) err-contract-paused)
         (asserts! (check-award-permission tx-sender achievement-type) err-not-authorized)
         (asserts! (get active template) err-achievement-inactive)
         (asserts! (not (is-some (has-achievement recipient achievement-type))) err-already-earned)
@@ -368,6 +371,13 @@
         (update-awarder-count tx-sender achievement-type)
         (var-set last-token-id new-token-id)
         (ok new-token-id)
+    )
+)
+
+(define-public (set-paused (value bool))
+    (begin
+        (asserts! (is-eq tx-sender (var-get contract-owner)) err-owner-only)
+        (ok (var-set paused value))
     )
 )
 
